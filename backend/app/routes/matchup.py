@@ -1,8 +1,9 @@
-# backend/app/routes/matchups.py
+# backend/app/routes/matchup.py
+import uuid
 from flask import Blueprint, jsonify, request, g
 from app.auth import require_auth
-from app.extensions import db
-from app.models import LeagueState, Team, Matchup, WeeklyPerformance, Player
+from app.models import League, LeagueState, Matchup, Team
+from app.services.scoring_engine import serialize_matchup_detail
 
 matchups_bp = Blueprint("matchups", __name__, url_prefix="/api/v1/matchups")
 
@@ -11,82 +12,62 @@ matchups_bp = Blueprint("matchups", __name__, url_prefix="/api/v1/matchups")
 @require_auth
 def get_current_matchup():
     """
-    Retrieves the current week's matchup and player performances 
-    for the authenticated user's team.
+    Retrieves the current week's (or requested ?week=) matchup and player performances
+    for the authenticated user's team (optionally scoped by ?league_id=).
     """
-    # 1. Determine active week from league state
-    state = LeagueState.query.order_by(LeagueState.id.desc()).first()
-    current_week = state.current_week if state else 8
+    league_id = request.args.get("league_id")
+    requested_week = request.args.get("week", type=int)
+    uid = uuid.UUID(g.user_id)
 
-    # 2. Identify the user's team
-    user_team = Team.query.filter_by(user_id=g.user_id).first()
-    if not user_team:
-        # Fallback to team_001 if testing without bound UUID
-        user_team = Team.query.filter_by(id="team_001").first()
+    league = League.query.filter_by(id=league_id).first() if league_id else None
+    if league_id and not league:
+        return jsonify({"error": "League not found"}), 404
+
+    if league:
+        current_week = requested_week or league.current_week
+        user_team = Team.query.filter_by(league_id=league.id, user_id=uid).first()
         if not user_team:
-            return jsonify({"error": "Team not found for current user"}), 404
-
-    # 3. Locate the matchup involving this team for the active week
-    matchup = Matchup.query.filter(
-        Matchup.week == current_week,
-        (Matchup.home_team_id == user_team.id) | (Matchup.away_team_id == user_team.id)
-    ).first()
+            return jsonify({"error": "You do not have a team in this league"}), 404
+        matchup = Matchup.query.filter(
+            Matchup.league_id == league.id,
+            Matchup.week == current_week,
+            (Matchup.home_team_id == user_team.id) | (Matchup.away_team_id == user_team.id),
+        ).first()
+    else:
+        state = LeagueState.query.order_by(LeagueState.id.desc()).first()
+        current_week = requested_week or (state.current_week if state else 8)
+        user_team = Team.query.filter_by(user_id=uid).first()
+        if not user_team:
+            user_team = Team.query.filter_by(id="team_001").first()
+            if not user_team:
+                return jsonify({"error": "Team not found for current user"}), 404
+        matchup = Matchup.query.filter(
+            Matchup.week == current_week,
+            (Matchup.home_team_id == user_team.id) | (Matchup.away_team_id == user_team.id),
+        ).first()
 
     if not matchup:
         return jsonify({
             "message": f"No matchup scheduled for {user_team.name} in Week {current_week}",
-            "current_week": current_week
+            "current_week": current_week,
+            "my_team": user_team.to_dict(),
         }), 404
 
-    # 4. Fetch all player performances for this matchup
-    performances = (
-        WeeklyPerformance.query
-        .filter_by(matchup_id=matchup.id)
-        .join(Player, WeeklyPerformance.player_id == Player.id)
-        .all()
-    )
-
-    home_roster = []
-    away_roster = []
-
-    for p in performances:
-        item = p.to_dict()
-        if p.team_id == matchup.home_team_id:
-            home_roster.append(item)
-        else:
-            away_roster.append(item)
-
-    return jsonify({
-        "matchup_id": matchup.id,
-        "week": matchup.week,
-        "season": matchup.season,
-        "status": matchup.status,
-        "home_team": {
-            "id": matchup.home_team.id if matchup.home_team else matchup.home_team_id,
-            "name": matchup.home_team.name if matchup.home_team else "Home Team",
-            "score": matchup.home_total_score,
-            "roster": home_roster
-        },
-        "away_team": {
-            "id": matchup.away_team.id if matchup.away_team else matchup.away_team_id,
-            "name": matchup.away_team.name if matchup.away_team else "Away Team",
-            "score": matchup.away_total_score,
-            "roster": away_roster
-        }
-    }), 200
+    detail = serialize_matchup_detail(matchup)
+    detail["my_team_id"] = user_team.id
+    return jsonify(detail), 200
 
 
 @matchups_bp.route("/<matchup_id>", methods=["GET"])
 @require_auth
 def get_matchup_by_id(matchup_id):
-    """Retrieves full details and roster breakdown for any specific matchup ID."""
+    """Retrieves full details, coach info, rosters, and point breakdowns for any matchup ID."""
     matchup = Matchup.query.filter_by(id=matchup_id).first()
     if not matchup:
         return jsonify({"error": f"Matchup {matchup_id} not found"}), 404
 
-    performances = WeeklyPerformance.query.filter_by(matchup_id=matchup.id).all()
-
-    return jsonify({
-        "matchup": matchup.to_dict(),
-        "performances": [p.to_dict() for p in performances]
-    }), 200
+    detail = serialize_matchup_detail(matchup)
+    # Keep legacy keys as well for backward compatibility
+    detail["matchup"] = matchup.to_dict()
+    detail["performances"] = detail["home_team"]["roster"] + detail["away_team"]["roster"]
+    return jsonify(detail), 200
